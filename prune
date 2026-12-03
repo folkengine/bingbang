@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+
+# Removes local and remote git branches that are no longer needed.
+#
+#   $> prune         # dry run: shows what would go, changes nothing
+#   $> prune --go    # fetches, then deletes
+#
+# A branch goes when one of these is true:
+#   - it is merged into the main branch (local and origin)
+#   - its upstream branch is gone from origin (a squash-merged PR, for example)
+#
+# The main branch, master, develop and the current branch are never touched.
+
+set -euo pipefail
+
+go=false
+case "${1:-}" in
+    --go) go=true ;;
+    "") ;;
+    *) echo "usage: prune [--go]" >&2; exit 1 ;;
+esac
+
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "prune: not a git repo" >&2; exit 1; }
+
+remote=origin
+has_remote=false
+git remote | grep -qx "$remote" && has_remote=true
+
+if $go && $has_remote; then
+    git fetch --prune "$remote"
+fi
+
+# Find the main branch: origin's HEAD, then main, then master.
+base=""
+if $has_remote; then
+    base=$(git symbolic-ref --quiet --short "refs/remotes/$remote/HEAD" 2>/dev/null | sed "s#^$remote/##" || true)
+fi
+if [[ -z "$base" ]]; then
+    for b in main master; do
+        if git show-ref --verify --quiet "refs/heads/$b"; then base=$b; break; fi
+    done
+fi
+[[ -n "$base" ]] || { echo "prune: cannot find the main branch" >&2; exit 1; }
+
+current=$(git branch --show-current)
+keep="^($base|main|master|develop|${current:-HEAD})$"
+
+# Local branches merged into the main branch.
+merged_local=$(git for-each-ref --format='%(refname:short)' --merged "$base" refs/heads/ \
+    | grep -Ev "$keep" || true)
+
+# Local branches whose upstream is gone.
+gone_local=$(git for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads/ \
+    | awk '$2 == "[gone]" { print $1 }' \
+    | grep -Ev "$keep" || true)
+if [[ -n "$merged_local" ]]; then
+    gone_local=$(grep -vxF -f <(echo "$merged_local") <<<"$gone_local" || true)
+fi
+
+# Remote branches merged into the main branch.
+merged_remote=""
+if $has_remote && git show-ref --verify --quiet "refs/remotes/$remote/$base"; then
+    merged_remote=$(git for-each-ref --format='%(refname:short)' --merged "$remote/$base" "refs/remotes/$remote/" \
+        | sed "s#^$remote/##" \
+        | grep -Ev "^HEAD$|^$remote$" \
+        | grep -Ev "$keep" || true)
+fi
+
+if [[ -z "$merged_local$gone_local$merged_remote" ]]; then
+    echo "prune: nothing to remove (main branch: $base)"
+    exit 0
+fi
+
+show() {
+    [[ -n "$2" ]] || return 0
+    echo "$1"
+    sed 's/^/  /' <<<"$2"
+}
+
+echo "main branch: $base"
+show "local, merged:" "$merged_local"
+show "local, upstream gone:" "$gone_local"
+show "$remote, merged:" "$merged_remote"
+
+if ! $go; then
+    echo
+    echo "dry run. Run 'prune --go' to fetch and delete."
+    exit 0
+fi
+
+[[ -z "$merged_local" ]] || xargs git branch -d <<<"$merged_local"
+[[ -z "$gone_local" ]] || xargs git branch -D <<<"$gone_local"
+[[ -z "$merged_remote" ]] || xargs git push "$remote" --delete <<<"$merged_remote"

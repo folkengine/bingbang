@@ -69,6 +69,18 @@ Launches Balatro on macOS with the [Lovely](https://github.com/ethangreen-dev/lo
 loader injected, by running the game directory's `run_lovely_macos.sh`. Looks in the standard Steam
 location unless $BALATRO_DIR is set. Any arguments are passed through to the game.
 
+### prune
+
+Removes git branches that are no longer needed. A branch goes if it is merged into the main
+branch, or if its upstream on origin is gone (for example, after a squash-merged PR). Works on
+local branches and on origin. The main branch, master, develop and the current branch are
+never touched.
+
+```
+$> prune        # dry run: lists what would go, changes nothing
+$> prune --go   # runs git fetch --prune, then deletes
+```
+
 ### mdtxt
 
 Strips markdown down to its text. Headings, emphasis, link syntax, list markers
