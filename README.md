@@ -88,6 +88,23 @@ $> mdtxt *.md | wc -w
 
 Generates a random password. Taken from [this article](https://www.howtogeek.com/howto/30184/10-ways-to-generate-a-random-password-from-the-command-line/) by [@LowellHeddings](https://twitter.com/lowellheddings).
 
+### sweep
+
+Frees disk space on macOS by clearing caches this account owns, without sudo. With no arguments
+it only lists each cache and its size. `--go` deletes them. `--trash` also empties the Trash.
+
+```
+$> sweep
+$> sweep --go
+$> sweep --go --trash
+```
+
+It empties `~/Library/Caches`, `~/Library/Logs`, `~/.cache`, the npm, bun, Gradle and Cargo download
+caches, Xcode DerivedData and simulator caches, and the `Cache`/`Code Cache`/`GPUCache` folders
+that Chromium and Electron apps keep under `~/Library/Application Support`. It also runs
+`brew cleanup`, `go clean -cache -modcache` and `pnpm store prune` if those tools are installed.
+Everything it removes is rebuilt or downloaded again when needed. Quit browsers and editors first.
+
 ### testnet
 
 Fires up a local geth Ropsten(aka testnet) instance.

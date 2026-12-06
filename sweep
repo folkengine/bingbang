@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+
+# Frees disk space by clearing caches that this account owns. Never uses sudo.
+#
+#   $> sweep                  # dry run: list each cache and its size
+#   $> sweep --go             # clear them
+#   $> sweep --go --trash     # clear them and empty the Trash
+#
+# Everything cleared is rebuilt or downloaded again on demand. Quit browsers and
+# editors first, since some apps get confused when their cache vanishes while running.
+
+set -uo pipefail
+shopt -s nullglob
+
+go=false
+trash=false
+for arg in "$@"; do
+    case "$arg" in
+        --go) go=true ;;
+        --trash) trash=true ;;
+        -h|--help) sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "sweep: unknown option '$arg'. Try --go, --trash or --help" >&2; exit 1 ;;
+    esac
+done
+
+lib="$HOME/Library"
+
+# Directories whose contents are deleted. The directories themselves are kept.
+targets=(
+    "$lib/Caches"
+    "$lib/Logs"
+    "$HOME/.cache"
+    "$HOME/.npm/_cacache"
+    "$HOME/.bun/install/cache"
+    "$HOME/.gradle/caches"
+    "$HOME/.cargo/registry/cache"
+    "$HOME/.cargo/registry/src"
+    "$HOME/.cargo/git/checkouts"
+    "$lib/Developer/Xcode/DerivedData"
+    "$lib/Developer/Xcode/iOS DeviceSupport"
+    "$lib/Developer/CoreSimulator/Caches"
+    "$lib/Application Support/Code/CachedExtensionVSIXs"
+)
+
+# Chromium and Electron apps (VS Code, Slack, Discord, Obsidian...) keep their caches here.
+for app in "$lib/Application Support"/*/; do
+    for sub in "Cache" "Code Cache" "GPUCache" "CachedData" "Service Worker/CacheStorage"; do
+        targets+=("${app}${sub}")
+    done
+done
+
+if $trash; then
+    targets+=("$HOME/.Trash")
+fi
+
+size_kb() {
+    du -sk "$1" 2>/dev/null | cut -f1
+}
+
+human() {
+    awk -v kb="$1" 'BEGIN {
+        split("K M G T", unit, " ")
+        i = 1
+        while (kb >= 1024 && i < 4) { kb /= 1024; i++ }
+        printf (i == 1 ? "%d%s" : "%.1f%s"), kb, unit[i]
+    }'
+}
+
+free_kb() {
+    df -k "$HOME" | awk 'NR == 2 { print $4 }'
+}
+
+empty_dir() {
+    local dir="$1"
+    [[ -d "$dir" && "$dir" != "$HOME" && "$dir" != "/" ]] || return 0
+    find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+}
+
+# Caches that are better cleared by the tool that owns them.
+tools=()
+command -v brew >/dev/null && tools+=("brew cleanup --prune=all -s")
+command -v go >/dev/null && tools+=("go clean -cache -modcache")
+command -v pnpm >/dev/null && tools+=("pnpm store prune")
+
+total=0
+for dir in "${targets[@]}"; do
+    [[ -d "$dir" ]] || continue
+    kb=$(size_kb "$dir")
+    [[ -n "$kb" && "$kb" -gt 0 ]] || continue
+    total=$((total + kb))
+    printf '%8s  %s\n' "$(human "$kb")" "${dir/#$HOME/~}"
+done
+printf '%8s  total\n' "$(human "$total")"
+
+for cmd in ${tools[@]+"${tools[@]}"}; do
+    echo "    also  $cmd"
+done
+
+if ! $go; then
+    echo
+    echo "Dry run. Nothing was deleted. Run 'sweep --go' to clear these."
+    exit 0
+fi
+
+before=$(free_kb)
+
+echo
+for cmd in ${tools[@]+"${tools[@]}"}; do
+    echo "running: $cmd"
+    $cmd >/dev/null 2>&1 || echo "  ($cmd failed, skipping)"
+done
+
+for dir in "${targets[@]}"; do
+    empty_dir "$dir"
+done
+
+if $trash && { ! ls "$HOME/.Trash" >/dev/null 2>&1 || [[ -n "$(ls -A "$HOME/.Trash")" ]]; }; then
+    echo "Some Trash items could not be removed. Give your terminal Full Disk Access, or empty it in Finder."
+fi
+
+after=$(free_kb)
+echo
+echo "Freed $(human $((after - before))). $(human "$after") now available."
