@@ -103,3 +103,18 @@ Generates a random password. Taken from [this article](https://www.howtogeek.com
 ### testnet
 
 Fires up a local geth Ropsten(aka testnet) instance.
+
+### wasmcheck
+
+Finds problems with the Rust wasm toolchain and prints the command that fixes each one, such as
+an out of date `wasm-pack`, a missing `wasm32-unknown-unknown` target, or a `wasm-bindgen` CLI
+that doesn't match the crate. It only suggests; it never installs anything.
+
+```
+$> wasmcheck                  # check the installed tools
+$> wasmcheck make pkg         # run a build, then explain the problems it printed
+$> wasmcheck - < build.log    # explain the problems in a saved log
+```
+
+When given a command, it exits with that command's status. Otherwise it exits 1 if there is
+something to fix.

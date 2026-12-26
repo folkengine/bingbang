@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+
+# Finds problems with the Rust wasm toolchain and prints the commands that fix them.
+# It never installs anything itself.
+#
+#   $> wasmcheck                   # check the installed tools
+#   $> wasmcheck make pkg          # run a build, then explain the problems it printed
+#   $> wasmcheck - < build.log     # explain the problems in a saved log
+#
+# Exit status: with a command, the command's own status. Otherwise 1 if there is
+# something to fix, 0 if not.
+
+set -euo pipefail
+
+target=wasm32-unknown-unknown
+problems=0
+
+usage() {
+    echo "usage: wasmcheck [command [args...] | -]" >&2
+}
+
+# problem <what is wrong> <fix> [more fix lines...]
+problem() {
+    problems=$((problems + 1))
+    echo
+    echo "✗ $1"
+    shift
+    printf '    %s\n' "$@"
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# The first real wasm-pack on the PATH. mise shims are skipped unless mise has one active.
+wasm_pack_path() {
+    local p
+    while IFS= read -r p; do
+        if [[ "$p" == */mise/shims/* ]]; then
+            p=$(mise which wasm-pack 2>/dev/null) || continue
+        fi
+        echo "$p"
+        return
+    done < <(type -aP wasm-pack)
+}
+
+# The command that updates wasm-pack, matched to how it was installed.
+wasm_pack_update() {
+    local path cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+    path=$(wasm_pack_path)
+    # Homebrew and npm put a symlink on the PATH, so look at what it points to.
+    case "$path $(readlink "$path" 2>/dev/null || true)" in
+        " ")               echo "cargo install wasm-pack --locked" ;;
+        */mise/installs/*) echo "mise upgrade --bump   # wasm-pack is managed by mise" ;;
+        */Cellar/*)        echo "brew upgrade wasm-pack" ;;
+        */node_modules/*)  echo "npm install -g wasm-pack@latest" ;;
+        *)
+            if grep -qs '^"wasm-pack ' "$cargo_home/.crates.toml"; then
+                echo "cargo install wasm-pack --locked"
+            else
+                # Put there by the installer script: cargo needs --force to replace it.
+                echo "cargo install wasm-pack --locked --force"
+            fi ;;
+    esac
+}
+
+# Succeeds if version $1 is older than version $2.
+older() {
+    local a b i
+    IFS=. read -r -a a <<<"${1%%-*}"
+    IFS=. read -r -a b <<<"${2%%-*}"
+    for i in 0 1 2; do
+        (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 0
+        (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 1
+    done
+    return 1
+}
+
+# The wasm-bindgen version pinned by the Cargo.lock in this directory, if any.
+locked_bindgen() {
+    [[ -f Cargo.lock ]] || return 0
+    awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock
+}
+
+check_tools() {
+    local v latest libdir locked
+
+    if ! have cargo; then
+        problem "Rust is not installed" \
+            "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+    else
+        echo "✓ $(cargo --version)"
+        libdir=$(rustc --print target-libdir --target "$target" 2>/dev/null || true)
+        if [[ -d "$libdir" ]]; then
+            echo "✓ $target target"
+        else
+            problem "the $target target is not installed" "rustup target add $target"
+        fi
+    fi
+
+    if [[ -z "$(wasm_pack_path)" ]]; then
+        problem "wasm-pack is not installed" "$(wasm_pack_update)"
+    else
+        v=$(wasm-pack --version | awk '{ print $2 }')
+        # GitHub redirects /latest to the newest tag.
+        latest=$(curl -fsS -m 10 -o /dev/null -w '%{redirect_url}' \
+            https://github.com/wasm-bindgen/wasm-pack/releases/latest 2>/dev/null || true)
+        latest=${latest##*/v}
+        if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "? wasm-pack $v (could not look up the latest version)"
+        elif older "$v" "$latest"; then
+            problem "wasm-pack $v is out of date, the latest is $latest" "$(wasm_pack_update)"
+        else
+            echo "✓ wasm-pack $v"
+        fi
+    fi
+
+    # Optional, since wasm-pack fetches its own. If installed, it has to match the crate.
+    locked=$(locked_bindgen)
+    if have wasm-bindgen && [[ -n "$locked" ]]; then
+        v=$(wasm-bindgen --version | awk '{ print $2 }')
+        if [[ "$v" == "$locked" ]]; then
+            echo "✓ wasm-bindgen $v"
+        else
+            problem "wasm-bindgen CLI is $v but Cargo.lock has $locked" \
+                "cargo install wasm-bindgen-cli --version $locked --locked --force"
+        fi
+    fi
+}
+
+check_log() {
+    local log=$1 found locked
+
+    seen() { grep -qE -- "$1" "$log"; }
+
+    found=$(sed -nE 's/.*newer version of wasm-pack available, the new version is: ([^,]+), you are using: ([0-9.]*[0-9]).*/wasm-pack \2 is out of date, the latest is \1/p' "$log" | head -1)
+    [[ -z "$found" ]] || problem "$found" "$(wasm_pack_update)"
+
+    if seen 'wasm-pack: (command )?not found|command not found: wasm-pack|wasm-pack: No such file'; then
+        problem "wasm-pack is not installed" "$(wasm_pack_update)"
+    fi
+
+    if seen "$target.? target (may not be installed|not found)|$target target needs to be installed"; then
+        problem "the $target target is not installed" "rustup target add $target"
+    fi
+
+    if seen 'different bindgen format|binary schema version'; then
+        locked=$(locked_bindgen)
+        problem "the wasm-bindgen CLI does not match the crate's wasm-bindgen version" \
+            "cargo install wasm-bindgen-cli --version ${locked:-<version in Cargo.lock>} --locked --force"
+    fi
+
+    if seen 'wasm-opt: (command )?not found|command not found: wasm-opt|wasm-opt: No such file|Skipping wasm-opt'; then
+        if have brew; then
+            problem "wasm-opt is missing, so the wasm is not optimized" "brew install binaryen"
+        else
+            problem "wasm-opt is missing, so the wasm is not optimized" "cargo install wasm-opt --locked"
+        fi
+    fi
+
+    if seen 'crate-type must be cdylib'; then
+        problem "the crate is not set up to build wasm. Add this to Cargo.toml:" \
+            '[lib]' 'crate-type = ["cdylib", "rlib"]'
+    fi
+
+    if seen 'Ensure that you have .*wasm-bindgen.* as a dependency'; then
+        problem "the crate does not depend on wasm-bindgen" "cargo add wasm-bindgen"
+    fi
+}
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    "") check_tools ;;
+    -)
+        log=$(mktemp)
+        trap 'rm -f "$log"' EXIT
+        cat > "$log"
+        check_log "$log" ;;
+    -*) usage; exit 2 ;;
+    *)
+        log=$(mktemp)
+        trap 'rm -f "$log"' EXIT
+        status=0
+        "$@" 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
+        check_log "$log"
+        echo
+        if (( problems == 0 )); then
+            echo "wasmcheck: no known wasm toolchain problems in the output"
+        else
+            echo "wasmcheck: $problems to fix"
+        fi
+        (( status == 0 )) || echo "wasmcheck: '$*' failed with status $status"
+        exit "$status" ;;
+esac
+
+echo
+if (( problems == 0 )); then
+    echo "wasmcheck: nothing to fix"
+else
+    echo "wasmcheck: $problems to fix"
+    exit 1
+fi
